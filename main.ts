@@ -120,7 +120,10 @@ await runBars({
       bestClose.set(symbol, best);
       const entry = entryPrice.get(symbol);
       const stopHit = entry !== undefined && px < entry * (1 - STOP_LOSS);
-      const trailHit = px < best * (1 - TRAILING_STOP);
+      // The trailing stop only arms once the position has actually been in
+      // profit; before that the fixed stop-loss is the binding exit, and a
+      // 7% trail from a flat entry would just duplicate it with more noise.
+      const trailHit = entry !== undefined && best > entry && px < best * (1 - TRAILING_STOP);
       if (stopHit || trailHit) {
         orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         soldNow.add(symbol);
