@@ -1,25 +1,24 @@
-// Oversold-bounce rotation for the solana-bars-1h replay.
+// Oversold-bounce rotation, v3: patient bounce harvesting.
 //
-// Hourly crypto bars mean-revert more than they trend at this horizon: an
-// asset that has fallen hard over the last few hours tends to bounce, and
-// one that has not fallen offers no edge. So every 4 bars this bot ranks
-// the universe by trailing 8-bar log return, buys the four deepest fallers
-// that are down more than 2% over that window, split evenly (the 25%
-// weight cap makes four names a full book), and holds cash when nothing is
-// oversold. A position leaves at the first rotation where it is no longer
-// among the deepest fallers, which banks the bounce instead of riding the
-// next leg down. Kept positions are never resized, keeping fees low.
+// Hourly crypto bars mean-revert more than they trend at this horizon, but
+// the bounce takes most of a day to play out: rotating out of a faller as
+// soon as it leaves the deepest-faller list churns fees and cuts the
+// recovery short. So every 2 bars this bot ranks the universe by trailing
+// 8-bar log return and buys the four deepest fallers down more than 2.5%
+// over that window, split evenly (the 25% weight cap makes four names a
+// full book), holding cash when nothing is oversold. A position is only
+// rotated out once it has been held at least 18 bars and is no longer
+// among the deepest fallers; kept positions are never resized.
 //
-// Risk exits run every bar: a position down 6% from its fill is cut at the
-// next open. That sits well outside the bounce thesis (a further 6% slide
-// after an 8-hour washout means the fall is structural, not noise) and
-// protects the 25% drawdown guardrail in a crash.
+// Risk exits run every bar and bypass the minimum hold: a position up
+// 3.5% from its fill is banked (the bounce has paid), and one down 6% is
+// cut (a further slide after an 8-hour washout is structural, not noise,
+// and the cut protects the 25% drawdown guardrail in a crash).
 //
 // Guardrails: at least 8 trades. If nothing is oversold at a rotation, a
-// $50 probe in the deepest faller is held until the next rotation, so a
-// calm window still produces round trips for a few cents of fees. A late
-// check (bar 60 of the scored window) forces one sell-and-rebuy rotation
-// if fills are somehow still below eight.
+// $50 probe in the deepest faller keeps round trips alive for a few cents
+// of fees. A late check (bar 60 of the scored window) forces one
+// sell-and-rebuy rotation if fills are somehow still below eight.
 //
 // Deterministic: no clock, no randomness, no environment reads. Orders
 // decided on bar k fill at bar k+1's open (harness latency); sells never
@@ -28,17 +27,21 @@
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
 const LOOKBACK = 8; // bars of trailing return used for ranking
-const REBALANCE_EVERY = 4; // bars between rotations
+const REBALANCE_EVERY = 2; // bars between rotations
 const MAX_HELD = 4; // 4 x 25% weight cap = fully invested
-const MIN_DROP = 0.02; // trailing 8-bar log return must be below -2%
-const STOP_LOSS = 0.06; // sell if 6% below fill price
+const MIN_DROP = 0.025; // trailing 8-bar log return must be below -2.5%
+const MIN_HOLD = 18; // bars before a position may be rotated out
+const TAKE_PROFIT = 0.035; // sell if 3.5% above fill reference price
+const STOP_LOSS = 0.06; // sell if 6% below fill reference price
 const PROBE_USDC = 50n; // probe size when nothing qualifies
 const MAX_SLIPPAGE_BPS = 10_000; // fills are priced off deep pools; never reject on slip
 
 /** Latest close per symbol for every batch so far, indexed by seq. */
 const closes = new Map<string, (number | null)[]>();
-/** Entry reference price (decision-bar close) per held symbol. */
+/** Entry reference price (buy-decision-bar close) per held symbol. */
 const entryPrice = new Map<string, number>();
+/** Fill bar (decision seq + 1) per held symbol, for the minimum hold. */
+const entryBar = new Map<string, number>();
 /** Symbols held only as guardrail probes; exempt from risk exits. */
 const probes = new Set<string>();
 /** Buys to send on the next batch, after this batch's sells have filled. */
@@ -82,6 +85,7 @@ function buyOrders(state: BarsState, buys: typeof queuedBuys): OrderInput[] {
     if (b.probe) probes.add(b.symbol);
     const px = closes.get(b.symbol)?.[state.seq];
     if (px != null) entryPrice.set(b.symbol, px);
+    entryBar.set(b.symbol, state.seq + 1); // fills at next bar's open
   }
   return orders;
 }
@@ -106,15 +110,16 @@ await runBars({
       return orders;
     }
 
-    // Hourly risk exits.
+    // Hourly risk exits, bypassing the minimum hold.
     for (const [symbol, pos] of state.positions) {
       if (probes.has(symbol)) continue;
       const px = closes.get(symbol)?.[state.seq];
       const entry = entryPrice.get(symbol);
       if (px == null || entry === undefined) continue;
-      if (px < entry * (1 - STOP_LOSS)) {
+      if (px > entry * (1 + TAKE_PROFIT) || px < entry * (1 - STOP_LOSS)) {
         orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         entryPrice.delete(symbol);
+        entryBar.delete(symbol);
       }
     }
     if (orders.length > 0) return orders;
@@ -142,9 +147,11 @@ await runBars({
 
     const sells: OrderInput[] = [];
     for (const [symbol, pos] of state.positions) {
-      if (forceRotate || !want.includes(symbol)) {
+      const heldBars = state.seq - (entryBar.get(symbol) ?? state.seq);
+      if (forceRotate || (!want.includes(symbol) && heldBars >= MIN_HOLD)) {
         sells.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         entryPrice.delete(symbol);
+        entryBar.delete(symbol);
         probes.delete(symbol);
       }
     }
@@ -159,7 +166,7 @@ await runBars({
       }
     } else if (!state.positions.has(scored[0].symbol)) {
       // Nothing oversold: keep the trade count alive with a tiny probe in
-      // the deepest faller; it is sold at the next rotation.
+      // the deepest faller; it rotates out under the same minimum hold.
       const probeNotional = PROBE_USDC * 10n ** BigInt(state.hello.capital.quote_scale);
       buys.push({ symbol: scored[0].symbol, notional: probeNotional, probe: true });
     }
