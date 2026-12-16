@@ -7,14 +7,17 @@
 Oversold-bounce rotation bot for make.fun's Free Solana Hourly Bars
 Sprint (72h net PnL, paper trading only). Every 4 hourly bars it ranks the
 seven-asset universe by trailing 8-bar log return, buys the four deepest
-fallers that are down more than 2% over 8 bars and more than 2% over the
-trailing 24 bars in equal weight (cash for the rest), never resizes kept
-positions, and only rotates a name out after a 20-bar minimum hold once it
-leaves the deepest-faller list (held names still in the five deepest and
-down more than 0.6% are kept). Hourly risk exits bypass the minimum hold:
-bank a position up 3.5% from fill, cut one down 6%. When nothing qualifies
-it holds cash apart from tiny probe trades that keep the minimum-trades
-guardrail satisfied.
+fallers that are down more than 2% over 8 bars and more than 3% over the
+trailing 40 bars in equal weight, fills any empty slots at half size with
+the next-deepest fallers down more than 1% over 8 bars that pass the same
+40-bar washout check (cash for the rest), never resizes kept positions,
+and only rotates a name out after a 20-bar minimum hold once it leaves
+the deepest-faller list (held names still in the six deepest and down
+more than 0.4% are kept). Hourly risk exits bypass the minimum hold:
+bank a position up 3.5% from fill, cut one down 6%, and close one that
+was up more than 2.5% but slipped back below its fill. When nothing
+qualifies it holds cash apart from tiny probe trades that keep the
+minimum-trades guardrail satisfied.
 
 ## Run it
 
