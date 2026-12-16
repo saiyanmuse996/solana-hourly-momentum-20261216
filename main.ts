@@ -1,21 +1,25 @@
-// Oversold-bounce rotation, v3: patient bounce harvesting.
+// Oversold-bounce rotation, v4: patient bounce harvesting, slower clock.
 //
 // Hourly crypto bars mean-revert more than they trend at this horizon, but
 // the bounce takes most of a day to play out: rotating out of a faller as
 // soon as it leaves the deepest-faller list churns fees and cuts the
-// recovery short. So every 2 bars this bot ranks the universe by trailing
-// 8-bar log return and buys the four deepest fallers down more than 2.5%
-// over that window, split evenly (the 25% weight cap makes four names a
-// full book), holding cash when nothing is oversold. A position is only
-// rotated out once it has been held at least 18 bars and is no longer
-// among the deepest fallers; kept positions are never resized.
+// recovery short. So every 4 bars this bot ranks the universe by trailing
+// 8-bar log return and buys the four deepest fallers down more than 2%
+// over that window that are also down more than 2% over the trailing 24
+// bars (a one-day washout, not an intraday dip; the 24-bar check is
+// waived until 24 bars of history exist), split evenly (the 25% weight
+// cap makes four names a full book), holding cash when nothing qualifies.
+// A position is only rotated out once it has been held at least 20 bars
+// and is no longer among the deepest fallers; a held name still in the
+// five deepest and down more than 0.6% over 8 bars is kept (hysteresis,
+// so borderline names are not churned). Kept positions are never resized.
 //
 // Risk exits run every bar and bypass the minimum hold: a position up
 // 3.5% from its fill is banked (the bounce has paid), and one down 6% is
-// cut (a further slide after an 8-hour washout is structural, not noise,
-// and the cut protects the 25% drawdown guardrail in a crash).
+// cut (a further slide after a washout is structural, not noise, and the
+// cut protects the 25% drawdown guardrail in a crash).
 //
-// Guardrails: at least 8 trades. If nothing is oversold at a rotation, a
+// Guardrails: at least 8 trades. If nothing qualifies at a rotation, a
 // $50 probe in the deepest faller keeps round trips alive for a few cents
 // of fees. A late check (bar 60 of the scored window) forces one
 // sell-and-rebuy rotation if fills are somehow still below eight.
@@ -27,10 +31,14 @@
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
 const LOOKBACK = 8; // bars of trailing return used for ranking
-const REBALANCE_EVERY = 2; // bars between rotations
+const REBALANCE_EVERY = 4; // bars between rotations
 const MAX_HELD = 4; // 4 x 25% weight cap = fully invested
-const MIN_DROP = 0.025; // trailing 8-bar log return must be below -2.5%
-const MIN_HOLD = 18; // bars before a position may be rotated out
+const MIN_DROP = 0.02; // trailing 8-bar log return must be below -2%
+const DAY_LOOKBACK = 24; // bars of trailing return for the washout check
+const MIN_DAY_DROP = 0.02; // trailing 24-bar log return must be below -2%
+const KEEP_EXTRA = 1; // hysteresis: keep held names ranked in top MAX_HELD+1
+const KEEP_DROP = 0.006; // ...while still down more than 0.6% over 8 bars
+const MIN_HOLD = 20; // bars before a position may be rotated out
 const TAKE_PROFIT = 0.035; // sell if 3.5% above fill reference price
 const STOP_LOSS = 0.06; // sell if 6% below fill reference price
 const PROBE_USDC = 50n; // probe size when nothing qualifies
@@ -61,11 +69,11 @@ function recordCloses(state: BarsState): void {
 }
 
 /** Trailing LOOKBACK-bar log return as of this batch, or null without history. */
-function trailingReturn(symbol: string, seq: number): number | null {
+function trailingReturn(symbol: string, seq: number, lookback: number = LOOKBACK): number | null {
   const arr = closes.get(symbol);
-  if (!arr || seq - LOOKBACK < 0) return null;
+  if (!arr || seq - lookback < 0) return null;
   const now = arr[seq];
-  const then = arr[seq - LOOKBACK];
+  const then = arr[seq - lookback];
   if (now == null || then == null || now <= 0 || then <= 0) return null;
   return Math.log(now / then);
 }
@@ -137,7 +145,19 @@ await runBars({
     scored.sort((a, b) => a.ret - b.ret || (a.symbol < b.symbol ? -1 : 1));
 
     const slots = Math.min(MAX_HELD, state.hello.caps.max_open_positions, state.hello.caps.max_orders_per_bar);
-    const want = scored.slice(0, slots).filter((s) => s.ret < -MIN_DROP).map((s) => s.symbol);
+    const want = scored
+      .slice(0, slots)
+      .filter((s) => s.ret < -MIN_DROP)
+      .filter((s) => {
+        const day = trailingReturn(s.symbol, state.seq, DAY_LOOKBACK);
+        return day === null || day < -MIN_DAY_DROP;
+      })
+      .map((s) => s.symbol);
+    // Hysteresis keep set: held names still near the deepest-faller list.
+    const keep = new Set(want);
+    for (const s of scored.slice(0, slots + KEEP_EXTRA)) {
+      if (s.ret < -KEEP_DROP && state.positions.has(s.symbol)) keep.add(s.symbol);
+    }
 
     // Late guardrail insurance: if fills are still short of eight near the
     // end of a 72-bar window, rotate the whole book once (sell now, rebuy
@@ -148,7 +168,7 @@ await runBars({
     const sells: OrderInput[] = [];
     for (const [symbol, pos] of state.positions) {
       const heldBars = state.seq - (entryBar.get(symbol) ?? state.seq);
-      if (forceRotate || (!want.includes(symbol) && heldBars >= MIN_HOLD)) {
+      if (forceRotate || (!keep.has(symbol) && heldBars >= MIN_HOLD)) {
         sells.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         entryPrice.delete(symbol);
         entryBar.delete(symbol);

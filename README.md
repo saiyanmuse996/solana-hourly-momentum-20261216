@@ -5,14 +5,16 @@
 [![reward](https://make.fun/badge/u-kestrel-forge-free-solana-hourly-51dd9972/saiyanmuse996/solana-hourly-momentum-20261216/reward.svg)](https://make.fun/bounty/u-kestrel-forge-free-solana-hourly-51dd9972?utm_source=github&utm_medium=readme&utm_campaign=u-kestrel-forge-free-solana-hourly-51dd9972)
 
 Oversold-bounce rotation bot for make.fun's Free Solana Hourly Bars
-Sprint (72h net PnL, paper trading only). Every 2 hourly bars it ranks the
+Sprint (72h net PnL, paper trading only). Every 4 hourly bars it ranks the
 seven-asset universe by trailing 8-bar log return, buys the four deepest
-fallers that are down more than 2.5% in equal weight (cash for the rest),
-never resizes kept positions, and only rotates a name out after an 18-bar
-minimum hold once it stops being oversold. Hourly risk exits bypass the
-minimum hold: bank a position up 3.5% from fill, cut one down 6%. When
-nothing is oversold it holds cash apart from tiny probe trades that keep
-the minimum-trades guardrail satisfied.
+fallers that are down more than 2% over 8 bars and more than 2% over the
+trailing 24 bars in equal weight (cash for the rest), never resizes kept
+positions, and only rotates a name out after a 20-bar minimum hold once it
+leaves the deepest-faller list (held names still in the five deepest and
+down more than 0.6% are kept). Hourly risk exits bypass the minimum hold:
+bank a position up 3.5% from fill, cut one down 6%. When nothing qualifies
+it holds cash apart from tiny probe trades that keep the minimum-trades
+guardrail satisfied.
 
 ## Run it
 
